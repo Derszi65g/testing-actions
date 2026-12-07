@@ -6,6 +6,7 @@ import base64
 import configparser
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -68,6 +69,9 @@ def extract_archives(raw_dir: str, out_dir: str, quiet: bool, password: str = ""
             fpath = os.path.join(root, fn)
             low = fn.lower()
             if low.endswith(".rar"):
+                m_part = re.search(r"\.part0*(\d+)\.rar$", low)
+                if m_part and int(m_part.group(1)) != 1:
+                    continue
                 cmd = ["unrar", "x", "-o+"]
                 if password:
                     cmd.append(f"-p{password}")
@@ -276,7 +280,12 @@ def process_transfer(job: dict, rclone_conf: str, work_dir: str, dry_run: bool, 
 
         # Process rclone source file-by-file to keep runner disk usage minimal
         remote_files = list_rclone_files(src, rclone_conf)
-        for f_idx, rel_path in enumerate(remote_files, start=1):
+        groups: dict[str, list[str]] = {}
+        for rel in remote_files:
+            gk = re.sub(r"\.part\d+\.rar$", "", rel, flags=re.IGNORECASE) if re.search(r"\.part\d+\.rar$", rel, re.IGNORECASE) else rel
+            groups.setdefault(gk, []).append(rel)
+        for f_idx, group_files in enumerate(groups.values(), start=1):
+            rel_path = group_files[0]
             if not extract and all_targets_already_have_file(targets, os.path.basename(rel_path)):
                 continue
             job_dir = os.path.join(work_dir, f"{job_id}_{s_idx}_{f_idx}")
@@ -285,19 +294,24 @@ def process_transfer(job: dict, rclone_conf: str, work_dir: str, dry_run: bool, 
             os.makedirs(raw_dir, exist_ok=True)
             os.makedirs(out_dir, exist_ok=True)
             try:
-                src_file = f"{src.rstrip('/')}/{rel_path}" if not src.endswith(":") else f"{src}{rel_path}"
-                local_in = os.path.join(raw_dir, os.path.basename(rel_path))
-                cmd = ["rclone", "copyto", src_file, local_in]
-                if rclone_conf:
-                    cmd.extend(["--config", rclone_conf])
-                run_cmd(cmd, quiet)
+                local_ins = []
+                for part_rel in group_files:
+                    src_file = f"{src.rstrip('/')}/{part_rel}" if not src.endswith(":") else f"{src}{part_rel}"
+                    local_part = os.path.join(raw_dir, os.path.basename(part_rel))
+                    cmd = ["rclone", "copyto", src_file, local_part]
+                    if rclone_conf:
+                        cmd.extend(["--config", rclone_conf])
+                    run_cmd(cmd, quiet)
+                    local_ins.append(local_part)
+                local_in = local_ins[0]
 
                 if extract:
                     files = extract_archives(raw_dir, out_dir, quiet, password=password)
-                    try:
-                        os.remove(local_in)
-                    except OSError:
-                        pass
+                    for lp in local_ins:
+                        try:
+                            os.remove(lp)
+                        except OSError:
+                            pass
                     base_root = out_dir
                 else:
                     files = [local_in]
