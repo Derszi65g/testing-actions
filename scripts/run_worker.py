@@ -11,6 +11,19 @@ import shutil
 import subprocess
 import tempfile
 import urllib.parse
+import urllib.request
+
+
+DEFAULT_BT_TRACKERS = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+]
+TRACKERS_LIST_URL = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
 
 
 def log(msg: str, quiet: bool) -> None:
@@ -219,6 +232,281 @@ def upload_to_targets(
                 existing.add(path_in_repo)
 
 
+def _bdecode_next(data: bytes, idx: int) -> tuple[object, int]:
+    if idx >= len(data):
+        raise ValueError("Unexpected end of bencoded data")
+    ch = data[idx:idx + 1]
+    if ch == b"i":
+        end = data.index(b"e", idx + 1)
+        return int(data[idx + 1:end]), end + 1
+    if ch == b"l":
+        items: list[object] = []
+        idx += 1
+        while data[idx:idx + 1] != b"e":
+            val, idx = _bdecode_next(data, idx)
+            items.append(val)
+        return items, idx + 1
+    if ch == b"d":
+        mapping: dict[bytes, object] = {}
+        idx += 1
+        while data[idx:idx + 1] != b"e":
+            key, idx = _bdecode_next(data, idx)
+            if not isinstance(key, bytes):
+                raise ValueError("Bencoded dict key must be bytes")
+            val, idx = _bdecode_next(data, idx)
+            mapping[key] = val
+        return mapping, idx + 1
+    if ch.isdigit():
+        colon = data.index(b":", idx)
+        length = int(data[idx:colon])
+        start = colon + 1
+        end = start + length
+        if end > len(data):
+            raise ValueError("Truncated bencoded byte string")
+        return data[start:end], end
+    raise ValueError(f"Invalid bencode token at index {idx}")
+
+
+def bdecode(data: bytes) -> object:
+    val, end = _bdecode_next(data, 0)
+    if end != len(data):
+        raise ValueError("Trailing bytes after bencoded value")
+    return val
+
+
+def parse_torrent_files(torrent_path: str) -> list[tuple[int, str]]:
+    with open(torrent_path, "rb") as f:
+        meta = bdecode(f.read())
+    if not isinstance(meta, dict) or not isinstance(meta.get(b"info"), dict):
+        raise ValueError("Invalid torrent metadata")
+    info = meta[b"info"]
+    raw_name = info.get(b"name.utf-8") or info.get(b"name") or b""
+    top_name = raw_name.decode("utf-8", errors="replace").strip() if isinstance(raw_name, bytes) else ""
+    if top_name in ("", ".", ".."):
+        top_name = ""
+
+    raw_files = info.get(b"files")
+    if not isinstance(raw_files, list):
+        return [(1, top_name)] if top_name else []
+
+    entries: list[tuple[int, str]] = []
+    for idx, fobj in enumerate(raw_files, start=1):
+        if not isinstance(fobj, dict):
+            continue
+        if fobj.get(b"attr") == b"p":
+            continue
+        raw_parts = fobj.get(b"path.utf-8") or fobj.get(b"path") or []
+        if not isinstance(raw_parts, list):
+            continue
+        parts: list[str] = []
+        is_pad = False
+        for seg in raw_parts:
+            if not isinstance(seg, bytes):
+                continue
+            s = seg.decode("utf-8", errors="replace").strip()
+            if s.startswith(".pad"):
+                is_pad = True
+                break
+            if s in ("", ".", ".."):
+                continue
+            parts.append(s)
+        if is_pad or not parts:
+            continue
+        rel_path = "/".join([top_name, *parts]) if top_name else "/".join(parts)
+        entries.append((idx, rel_path))
+    return entries
+
+
+def parse_select_file_spec(spec: str | list | None) -> set[int] | None:
+    if not spec:
+        return None
+    selected: set[int] = set()
+    if isinstance(spec, list):
+        for item in spec:
+            selected.add(int(item))
+        return selected or None
+    for part in str(spec).split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            start, end = int(a.strip()), int(b.strip())
+            if end < start:
+                start, end = end, start
+            selected.update(range(start, end + 1))
+        else:
+            selected.add(int(tok))
+    return selected or None
+
+
+def get_bt_trackers(job: dict) -> str:
+    candidates: list[str] = []
+    custom = job.get("trackers")
+    if isinstance(custom, list):
+        candidates.extend(str(t).strip() for t in custom if str(t).strip())
+    elif isinstance(custom, str) and custom.strip():
+        candidates.extend(t.strip() for t in custom.split(",") if t.strip())
+
+    live: list[str] = []
+    try:
+        req = urllib.request.Request(TRACKERS_LIST_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+            live = [line.strip() for line in text.splitlines() if line.strip() and "://" in line]
+    except Exception:
+        live = []
+
+    candidates.extend(live if live else DEFAULT_BT_TRACKERS)
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for t in candidates:
+        if t not in seen:
+            seen.add(t)
+            deduped.append(t)
+    return ",".join(deduped)
+
+
+def process_magnet_source(
+    src: str,
+    job: dict,
+    job_id: str,
+    s_idx: int,
+    targets: list[dict],
+    rclone_conf: str,
+    work_dir: str,
+    extract: bool,
+    password: str,
+    quiet: bool,
+) -> int:
+    meta_timeout = int(job.get("metadata_timeout", 180))
+    stop_timeout = int(job.get("stop_timeout", 300))
+    flatten = bool(job.get("flatten", False))
+    select_set = parse_select_file_spec(job.get("select_file"))
+    include_exts = [str(e).lower() for e in (job.get("include_exts") or []) if str(e).strip()]
+    trackers = get_bt_trackers(job)
+
+    meta_dir = os.path.join(work_dir, f"{job_id}_{s_idx}_meta")
+    os.makedirs(meta_dir, exist_ok=True)
+    total_files = 0
+    try:
+        meta_cmd = [
+            "aria2c",
+            "--dir", meta_dir,
+            "--bt-metadata-only=true",
+            "--bt-save-metadata=true",
+            "--enable-dht=true",
+            "--enable-peer-exchange=true",
+            "--bt-enable-lpd=false",
+            f"--bt-stop-timeout={meta_timeout}",
+            "--summary-interval=0",
+            "--console-log-level=error",
+        ]
+        if quiet:
+            meta_cmd.append("--quiet=true")
+        if trackers:
+            meta_cmd.append(f"--bt-tracker={trackers}")
+        meta_cmd.append(src)
+        run_cmd(meta_cmd, quiet)
+
+        torrent_files = [
+            os.path.join(meta_dir, fn)
+            for fn in sorted(os.listdir(meta_dir))
+            if fn.lower().endswith(".torrent")
+        ]
+        if not torrent_files:
+            raise RuntimeError("Torrent metadata not found")
+        torrent_file = torrent_files[0]
+
+        entries = parse_torrent_files(torrent_file)
+        filtered: list[tuple[int, str]] = []
+        for idx, rel_path in entries:
+            low = rel_path.lower()
+            if low.endswith((".torrent", ".aria2")):
+                continue
+            if select_set is not None and idx not in select_set:
+                continue
+            if include_exts and not any(low.endswith(ext) for ext in include_exts):
+                continue
+            filtered.append((idx, rel_path))
+
+        groups: dict[str, list[tuple[int, str]]] = {}
+        for idx, rel_path in filtered:
+            if extract and re.search(r"\.part\d+\.rar$", rel_path, re.IGNORECASE):
+                gk = re.sub(r"\.part\d+\.rar$", "", rel_path, flags=re.IGNORECASE)
+            else:
+                gk = f"{idx}:{rel_path}"
+            groups.setdefault(gk, []).append((idx, rel_path))
+
+        for f_idx, grp in enumerate(groups.values(), start=1):
+            if not extract:
+                check_rel = os.path.basename(grp[0][1]) if flatten else grp[0][1]
+                if all_targets_already_have_file(targets, check_rel):
+                    continue
+
+            job_dir = os.path.join(work_dir, f"{job_id}_{s_idx}_{f_idx}")
+            raw_dir = os.path.join(job_dir, "raw")
+            out_dir = os.path.join(job_dir, "out")
+            os.makedirs(raw_dir, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+            try:
+                dl_cmd = [
+                    "aria2c",
+                    "--dir", raw_dir,
+                    "--seed-time=0",
+                    "--follow-torrent=true",
+                    "--bt-remove-unselected-file=true",
+                    "--enable-dht=true",
+                    "--enable-peer-exchange=true",
+                    "--bt-enable-lpd=false",
+                    f"--bt-stop-timeout={stop_timeout}",
+                    "--file-allocation=none",
+                    "--allow-overwrite=true",
+                    "--max-connection-per-server=8",
+                    "--summary-interval=0",
+                    "--console-log-level=error",
+                    f"--select-file={','.join(str(i) for i, _ in grp)}",
+                ]
+                if quiet:
+                    dl_cmd.append("--quiet=true")
+                if trackers:
+                    dl_cmd.append(f"--bt-tracker={trackers}")
+                dl_cmd.append(torrent_file)
+                run_cmd(dl_cmd, quiet)
+
+                selected_paths = [
+                    os.path.join(raw_dir, rp)
+                    for _, rp in grp
+                    if os.path.isfile(os.path.join(raw_dir, rp))
+                ]
+                if not selected_paths:
+                    raise RuntimeError("Downloaded torrent file missing")
+
+                if extract:
+                    keep = {os.path.abspath(p) for p in selected_paths}
+                    for root, _, fns in os.walk(raw_dir):
+                        for fn in fns:
+                            fp = os.path.join(root, fn)
+                            if os.path.abspath(fp) not in keep:
+                                try:
+                                    os.remove(fp)
+                                except OSError:
+                                    pass
+                    files = extract_archives(raw_dir, out_dir, quiet, password=password)
+                    base_root = out_dir
+                else:
+                    files = selected_paths
+                    base_root = os.path.dirname(selected_paths[0]) if flatten else raw_dir
+
+                upload_to_targets(targets, files, base_root, rclone_conf, quiet)
+                total_files += len(files)
+            finally:
+                shutil.rmtree(job_dir, ignore_errors=True)
+    finally:
+        shutil.rmtree(meta_dir, ignore_errors=True)
+    return total_files
+
+
 def process_transfer(job: dict, rclone_conf: str, work_dir: str, dry_run: bool, quiet: bool) -> None:
     job_id = job.get("id", "unknown")
     extract = bool(job.get("extract", False))
@@ -231,10 +519,12 @@ def process_transfer(job: dict, rclone_conf: str, work_dir: str, dry_run: bool, 
         sources = [f"root_id:{rid}" for rid in job["root_ids"] if str(rid).strip()]
     elif job.get("root_id"):
         sources = [f"root_id:{str(job['root_id']).strip()}"]
+    elif job.get("sources"):
+        sources = [str(s).strip() for s in job["sources"] if str(s).strip()]
     elif job.get("source"):
         sources = [str(job["source"]).strip()]
     else:
-        raise ValueError(f"Job {job_id} needs source, root_id, or root_ids")
+        raise ValueError(f"Job {job_id} needs source, sources, root_id, or root_ids")
 
     if dry_run:
         log(f"[DRY-RUN] Job {job_id}: transfer ({len(sources)} source(s)) -> {len(targets)} target(s)", quiet)
@@ -252,6 +542,12 @@ def process_transfer(job: dict, rclone_conf: str, work_dir: str, dry_run: bool, 
             )
         else:
             src = src_spec
+
+        if src.startswith("magnet:"):
+            total_files += process_magnet_source(
+                src, job, job_id, s_idx, targets, rclone_conf, work_dir, extract, password, quiet
+            )
+            continue
 
         if src.startswith(("http://", "https://")):
             fname = urllib.parse.unquote(src.split("?")[0].rstrip("/").split("/")[-1]) or "payload.bin"

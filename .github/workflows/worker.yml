@@ -23,7 +23,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get -qq update > /dev/null 2>&1
-          sudo apt-get -qq install -y unrar p7zip-full curl unzip > /dev/null 2>&1
+          sudo apt-get -qq install -y unrar p7zip-full curl unzip aria2 > /dev/null 2>&1
           curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip
           sudo unzip -q -j -o /tmp/rclone.zip "*/rclone" -d /usr/local/bin
           sudo chmod +x /usr/local/bin/rclone
